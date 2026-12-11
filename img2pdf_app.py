@@ -126,16 +126,34 @@ def page_label(fmt, n, total):
         raise ValueError("Invalid page number format. Use {n} and/or {total}.")
 
 
-def add_image_page(builder, path, label, opts):
-    with Image.open(path) as im:
+def load_image(path):
+    """Open an image upright, with high bit-depth greyscale scaled down to 8 bits."""
+    # Given a path, Pillow memory-maps uncompressed grey TIFFs and scrambles rotated
+    # ones; given an open file it reads them normally.
+    with open(path, "rb") as f, Image.open(f) as im:
         img = ImageOps.exif_transpose(im)
-        if img.mode in ("RGBA", "LA", "P"):
-            img = img.convert("RGBA")
-            bg = Image.new("RGB", img.size, "white")
-            bg.paste(img, mask=img.split()[3])
-            img = bg
-        else:
-            img = img.convert("RGB")
+    if img.mode.startswith("I") or img.mode == "F":
+        # Pillow's own conversion clips at 255, which turns most 16-bit pictures white.
+        ranges = (1, 255, 65535) if img.mode == "F" else (65535,)
+        img = img.convert("F")
+        low, high = img.getextrema()
+        fitting = [r for r in ranges if low >= 0 and high <= r]
+        if fitting:
+            low, high = 0, fitting[0]  # otherwise stretch the picture's own range
+        scale = 255 / ((high - low) or 1)
+        img = img.point(lambda v: v * scale - low * scale).convert("L")
+    return img
+
+
+def add_image_page(builder, path, label, opts):
+    img = load_image(path)
+    if img.mode in ("RGBA", "LA", "P"):
+        img = img.convert("RGBA")
+        bg = Image.new("RGB", img.size, "white")
+        bg.paste(img, mask=img.split()[3])
+        img = bg
+    else:
+        img = img.convert("RGB")
     img = fit_on_page(img, opts["page_size"])
     if opts["colour"] == "Black & white":
         dpi = 300
@@ -361,8 +379,7 @@ class App(tk.Tk):
                 with pypdfium2.PdfDocument(path) as pdf:
                     im = pdf[0].render(scale=0.5).to_pil()
             else:
-                with Image.open(path) as src:
-                    im = ImageOps.exif_transpose(src)
+                im = load_image(path)
             im = im.convert("RGB")
             im.thumbnail((300, 160))
             self._show_preview(ImageTk.PhotoImage(im))

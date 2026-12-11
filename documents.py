@@ -259,8 +259,11 @@ def _grey_images(page, quality, max_dim, done):
                 continue
             done.add(ref.idnum)
             obj = ref.get_object()
-            # /Decode and colour-key /Mask depend on the original colour values.
-            if "/Decode" in obj or isinstance(obj.get("/Mask"), list) or obj.get("/ImageMask"):
+            # /Decode and colour-key /Mask depend on the original colour values,
+            # and pypdf misreads 16-bit samples.
+            if obj.get("/BitsPerComponent") == 16 or "/Decode" in obj or obj.get("/ImageMask"):
+                continue
+            if isinstance(obj.get("/Mask"), list):
                 continue
             picture = image.image
             if picture is None or picture.mode in ("1", "CMYK"):
