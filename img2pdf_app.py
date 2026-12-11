@@ -2,6 +2,7 @@
 
 Accepts images, PDF, Word, Excel, PowerPoint, OpenDocument, RTF, TXT and CSV files.
 Features: reorder files, JPEG compression + max-size downscaling,
+greyscale or black & white output,
 custom page numbering (start number, position, format), user watermark.
 Requires: pip install -r requirements.txt
 Office files also need Microsoft Office or LibreOffice installed.
@@ -20,6 +21,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageTk
 import documents
 
 PAGE_SIZES = {"A4": (2480, 3508), "Letter": (2550, 3300), "Fit to image": None}  # 300 dpi
+COLOUR_MODES = ["Colour", "Greyscale", "Black & white"]
 POSITIONS = ["Bottom center", "Bottom right", "Bottom left", "Top center", "Top right", "Top left"]
 WM_POSITIONS = ["Center (diagonal)", "Center", "Bottom right", "Top left", "Tiled"]
 
@@ -135,10 +137,22 @@ def add_image_page(builder, path, label, opts):
         else:
             img = img.convert("RGB")
     img = fit_on_page(img, opts["page_size"])
+    if opts["colour"] == "Black & white":
+        dpi = 300
+        if opts["page_size"] is None:
+            dpi = 150
+            if opts["max_dim"]:
+                img.thumbnail((opts["max_dim"], opts["max_dim"]), Image.LANCZOS)
+        # Paper-sized pages ignore max_dim: 1-bit text needs the full 300 dpi and stays small.
+        builder.add_black_white(img, img.width * 72 / dpi, img.height * 72 / dpi,
+                                label, opts["number"], opts["watermark"])
+        return
     if opts["watermark"]:
         img = draw_watermark(img, **opts["watermark"])
     if label is not None:
         draw_page_number(img, label, **opts["number"])
+    if opts["colour"] == "Greyscale":
+        img = img.convert("L")
     page_px, dpi = img.size, 300
     jpeg, jpeg_px = compress(img, opts["quality"], opts["max_dim"])
     if opts["page_size"] is None:
@@ -152,7 +166,7 @@ def build_pdf(files, out, opts, progress=lambda step, text: None):
         page_label(opts["number_format"], 1, 1)  # reject a bad format before any slow work
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         # Documents first: page numbering needs the total page count.
-        readers = {}
+        readers, pdf_paths = {}, {}
         for i, path in enumerate(files):
             name = os.path.basename(path)
             progress(i, f"Reading {name}")
@@ -160,21 +174,25 @@ def build_pdf(files, out, opts, progress=lambda step, text: None):
                 workdir = os.path.join(tmp, str(i))
                 os.mkdir(workdir)
                 try:
-                    readers[i] = documents.open_pdf(documents.to_pdf(path, workdir))
+                    pdf_paths[i] = documents.to_pdf(path, workdir)
+                    readers[i] = documents.open_pdf(pdf_paths[i])
                     len(readers[i].pages)
                 except Exception as e:
                     raise RuntimeError(f"{name}: {e}") from e
         total = sum(len(readers[i].pages) if i in readers else 1 for i in range(len(files)))
         n, last = opts["number_start"], opts["number_start"] + total - 1
         builder = documents.PdfBuilder()
+        grey = dict(quality=opts["quality"], max_dim=opts["max_dim"]) if opts["colour"] == "Greyscale" else None
         for i, path in enumerate(files):
             name = os.path.basename(path)
             progress(len(files) + i, f"Adding {name}")
             count = len(readers[i].pages) if i in readers else 1
             labels = [page_label(opts["number_format"], n + k, last) for k in range(count)] if opts["number"] else None
             try:
-                if i in readers:
-                    builder.add_document(readers[i], labels, opts["number"], opts["watermark"])
+                if i in readers and opts["colour"] == "Black & white":
+                    builder.add_document_black_white(pdf_paths[i], labels, opts["number"], opts["watermark"])
+                elif i in readers:
+                    builder.add_document(readers[i], labels, opts["number"], opts["watermark"], grey)
                 else:
                     add_image_page(builder, path, labels[0] if labels else None, opts)
             except Exception as e:
@@ -215,7 +233,7 @@ class App(tk.Tk):
         right.pack(side="right", fill="y")
 
         # Compression
-        box = ttk.LabelFrame(right, text="Images: compression and page size", padding=6)
+        box = ttk.LabelFrame(right, text="Size and colour", padding=6)
         box.pack(fill="x", pady=4)
         self.quality = tk.IntVar(value=70)
         self.maxdim = tk.IntVar(value=2000)
@@ -225,6 +243,13 @@ class App(tk.Tk):
         self.pagesize = tk.StringVar(value="A4")
         self._row(box, "Page size", ttk.Combobox(box, textvariable=self.pagesize, values=list(PAGE_SIZES),
                                                  state="readonly", width=12))
+        self.colour = tk.StringVar(value=COLOUR_MODES[0])
+        self._row(box, "Colour", ttk.Combobox(box, textvariable=self.colour, values=COLOUR_MODES,
+                                              state="readonly", width=12))
+        self.colour_hint = ttk.Label(box, wraplength=190, foreground="#555")
+        self.colour_hint.pack(anchor="w")
+        self.colour.trace_add("write", self._update_hint)
+        self._update_hint()
 
         # Page numbers
         box = ttk.LabelFrame(right, text="Page numbers", padding=6)
@@ -273,6 +298,13 @@ class App(tk.Tk):
         ttk.Label(row, text=label).pack(side="left")
         widget.pack(in_=row, side="right")
         widget.lift()  # the row was created later, so it would cover the widget
+
+    def _update_hint(self, *_):
+        self.colour_hint.config(text={
+            "Colour": "PDF and Office pages are kept as they are.",
+            "Greyscale": "Also shrinks pictures inside PDFs. Text stays searchable.",
+            "Black & white": "Best for scans. Text in PDFs will not be searchable.",
+        }[self.colour.get()])
 
     def _pick_colour(self):
         from tkinter import colorchooser
@@ -349,7 +381,8 @@ class App(tk.Tk):
                              size_pct=self.wm_size.get(), color=self.wm_color)
         if self.num_on.get():
             number = dict(pos=self.num_pos.get(), size_pct=self.num_size.get())
-        return dict(quality=self.quality.get(), max_dim=self.maxdim.get(), page_size=PAGE_SIZES[self.pagesize.get()],
+        return dict(colour=self.colour.get(), quality=self.quality.get(),
+                    max_dim=self.maxdim.get(), page_size=PAGE_SIZES[self.pagesize.get()],
                     number=number, number_start=self.num_start.get(), number_format=self.num_fmt.get(),
                     watermark=watermark)
 

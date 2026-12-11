@@ -1,7 +1,8 @@
 """Document support for IMG2PDF: converts files to PDF and stamps PDF pages.
 
 Office formats are converted by Microsoft Office (Windows) or, failing that,
-LibreOffice. Pages stay real PDF pages, so their text remains sharp and searchable.
+LibreOffice. Pages stay real PDF pages, so their text remains sharp and searchable,
+except in black & white mode, which turns each page into a 1-bit picture.
 """
 import base64
 import io
@@ -10,7 +11,10 @@ import shutil
 import subprocess
 import sys
 
+import pypdfium2
+from PIL import Image, ImageChops, ImageFilter
 from pypdf import PdfReader, PdfWriter, Transformation
+from pypdf.generic import NameObject, NumberObject
 from reportlab import rl_config
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase import pdfmetrics
@@ -25,6 +29,8 @@ PPT_EXT = {".pptx", ".ppt", ".pptm", ".ppsx", ".pps", ".odp"}
 OFFICE_EXT = WORD_EXT | EXCEL_EXT | PPT_EXT
 DOC_EXT = OFFICE_EXT | {".pdf"}
 TIMEOUT = 300  # seconds per file
+BW_DPI = 300
+BW_MAX_SIDE = 7000  # px, keeps poster-sized pages from exhausting memory
 
 # Macros are disabled (AutomationSecurity 3). The dummy passwords make protected
 # files fail with an error instead of waiting forever on a hidden password prompt.
@@ -229,6 +235,54 @@ def _watermark(c, w, h, text, pos, opacity, size_pct, color):
         stamp(w / 2, h / 2, 35 if "diagonal" in pos else 0)
 
 
+def to_black_white(img):
+    """Return a 1-bit copy of img, judging each area against its local background.
+
+    Comparing with the brightest nearby tone keeps unevenly lit photos of paper
+    readable, where one threshold for the whole page would blacken the shadows.
+    """
+    grey = img.convert("L")
+    small = grey.copy()
+    small.thumbnail((200, 200))
+    background = small.filter(ImageFilter.MaxFilter(9)).filter(ImageFilter.GaussianBlur(4))
+    limit = background.point(lambda v: int(max(v, 90) * 0.65)).resize(grey.size, Image.BILINEAR)
+    return ImageChops.subtract(grey, limit).point(lambda v: 255 if v else 0, "1")
+
+
+def _grey_images(page, quality, max_dim, done):
+    """Recompress a page's pictures as grey JPEGs wherever that makes them smaller."""
+    for key in page.images.keys():
+        try:
+            image = page.images[key]
+            ref = image.indirect_reference
+            if ref is None or ref.idnum in done:
+                continue
+            done.add(ref.idnum)
+            obj = ref.get_object()
+            # /Decode and colour-key /Mask depend on the original colour values.
+            if "/Decode" in obj or isinstance(obj.get("/Mask"), list) or obj.get("/ImageMask"):
+                continue
+            picture = image.image
+            if picture is None or picture.mode in ("1", "CMYK"):
+                continue
+            picture = picture.convert("RGB").convert("L")  # via RGB to drop any alpha; /SMask keeps it
+            if max_dim and max(picture.size) > max_dim:
+                picture.thumbnail((max_dim, max_dim), Image.LANCZOS)
+            buf = io.BytesIO()
+            picture.save(buf, "JPEG", quality=quality, optimize=True)
+        except Exception:
+            continue  # unusual image format: leave it, the grey overlay still applies
+        if buf.tell() >= len(obj._data):
+            continue
+        obj._data = buf.getvalue()
+        obj.pop("/DecodeParms", None)
+        obj[NameObject("/Filter")] = NameObject("/DCTDecode")
+        obj[NameObject("/ColorSpace")] = NameObject("/DeviceGray")
+        obj[NameObject("/BitsPerComponent")] = NumberObject(8)
+        obj[NameObject("/Width")] = NumberObject(picture.width)
+        obj[NameObject("/Height")] = NumberObject(picture.height)
+
+
 class PdfBuilder:
     """Collects image pages and document pages, in order, into one PDF."""
 
@@ -243,13 +297,46 @@ class PdfBuilder:
         c.save()
         self.writer.append(PdfReader(buf))
 
-    def add_document(self, reader, labels=None, number=None, watermark=None):
-        """Add every page of reader. labels: one page-number text per page."""
+    def add_black_white(self, img, width_pt, height_pt, label=None, number=None, watermark=None):
+        """Add img as a full 1-bit page (Pillow stores these with fax compression).
+
+        The stamps go on top: a faint watermark would vanish in black & white.
+        """
+        buf = io.BytesIO()
+        to_black_white(img).save(buf, "PDF", resolution=72)
+        first = len(self.writer.pages)
+        self.writer.append(PdfReader(buf))
+        page = self.writer.pages[first]
+        page.scale_to(width_pt, height_pt)
+        self._stamp([page], None if label is None else [label], number, watermark, grey=True)
+
+    def add_document(self, reader, labels=None, number=None, watermark=None, grey=None):
+        """Add every page of reader. labels: one page-number text per page.
+
+        grey: None to keep colours, or a dict of quality and max_dim for the pictures.
+        """
         first = len(self.writer.pages)
         self.writer.append(reader)
-        if labels is None and watermark is None:
-            return
         pages = [self.writer.pages[i] for i in range(first, len(self.writer.pages))]
+        if grey:
+            done = set()
+            for page in pages:
+                _grey_images(page, done=done, **grey)
+        self._stamp(pages, labels, number, watermark, grey=bool(grey))
+
+    def add_document_black_white(self, path, labels=None, number=None, watermark=None):
+        """Add every page of the PDF at path as a 1-bit picture."""
+        with pypdfium2.PdfDocument(path) as pdf:
+            for i in range(len(pdf)):
+                page = pdf[i]
+                w, h = page.get_size()
+                scale = min(BW_DPI / 72, BW_MAX_SIDE / max(w, h))
+                img = page.render(scale=scale, grayscale=True).to_pil()
+                self.add_black_white(img, w, h, labels[i] if labels else None, number, watermark)
+
+    def _stamp(self, pages, labels, number, watermark, grey):
+        if labels is None and watermark is None and not grey:
+            return
         buf = io.BytesIO()
         c = canvas.Canvas(buf)
         for i, page in enumerate(pages):
@@ -263,6 +350,14 @@ class PdfBuilder:
                 c.restoreState()
             if labels:
                 _number(c, w, h, labels[i], **number)
+            if grey:
+                # White in "Color" blend mode removes the colour of everything below it
+                # but keeps its brightness, so text and drawings need no rewriting.
+                c.saveState()
+                c.setBlendMode("Color")
+                c.setFillColorRGB(1, 1, 1)
+                c.rect(0, 0, w, h, stroke=0, fill=1)
+                c.restoreState()
             c.showPage()
         c.save()
         for page, overlay in zip(pages, PdfReader(buf).pages):
