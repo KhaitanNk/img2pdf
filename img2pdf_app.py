@@ -391,7 +391,7 @@ class App(tk.Tk):
         self.thumb = image  # keep a reference or Tk drops the picture
 
     # ---------- conversion ----------
-    def _options(self):
+    def _pdf_settings(self):
         watermark = number = None
         if self.wm_on.get() and self.wm_text.get().strip():
             watermark = dict(text=self.wm_text.get(), pos=self.wm_pos.get(), opacity=self.wm_opacity.get(),
@@ -408,7 +408,7 @@ class App(tk.Tk):
             messagebox.showwarning("No files", "Add some files first.")
             return
         try:
-            opts = self._options()
+            opts = self._pdf_settings()
         except tk.TclError as e:
             messagebox.showerror("Error", str(e))
             return
